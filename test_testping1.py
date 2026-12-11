@@ -2,7 +2,8 @@ import unittest
 import subprocess
 import sys
 from unittest.mock import patch, MagicMock
-from testping1 import is_reachable
+import ipaddress
+from testping1 import is_reachable, validate_scan_range, parse_cidr, parse_args
 
 class TestIsReachable(unittest.TestCase):
 
@@ -517,6 +518,115 @@ except (ValueError, TypeError) as e:
         # We verify that the string representation explicitly escapes the newline
         self.assertIn("\\n", result.stderr)
         self.assertNotIn("\nERROR: Log injected", result.stderr)
+
+
+class TestAllowPrivateAndHelpers(unittest.TestCase):
+
+    @patch('testping1.subprocess.run')
+    def test_allow_private_permits_rfc1918_and_ula_only(self, mock_run):
+        """Test allow_private=True allows RFC 1918 and RFC 4193 ULA addresses."""
+        mock_run.return_value.returncode = 0
+        for ip in ['10.0.0.1', '172.16.5.10', '192.168.43.1', 'fd00::1']:
+            self.assertTrue(is_reachable(ip, allow_private=True), f"Expected {ip} to be allowed")
+        self.assertEqual(mock_run.call_count, 4)
+
+    @patch('testping1.subprocess.run')
+    def test_allow_private_still_blocks_dangerous_ranges(self, mock_run):
+        """Test allow_private=True still blocks loopback, link-local, CGNAT, multicast, and mapped IPs."""
+        blocked_ips = [
+            '127.0.0.1', '169.254.169.254', '0.0.0.0', '224.0.0.1', '255.255.255.255',
+            '100.64.0.1', '::1', 'fe80::1', 'fec0::1', '::ffff:192.168.1.1', '::ffff:127.0.0.1',
+            '64:ff9b::192.168.1.1'
+        ]
+        for ip in blocked_ips:
+            with self.assertLogs(level='ERROR') as log:
+                self.assertFalse(is_reachable(ip, allow_private=True), f"Expected {ip} to stay blocked")
+                self.assertIn("IP address not allowed for scanning", log.output[0])
+        mock_run.assert_not_called()
+
+    @patch('testping1.subprocess.run')
+    def test_allow_private_requires_strict_bool(self, mock_run):
+        """Test truthy non-bool values for allow_private do not bypass SSRF protection."""
+        for truthy_val in [1, "true", ["yes"]]:
+            with self.assertLogs(level='ERROR'):
+                self.assertFalse(is_reachable('192.168.1.1', allow_private=truthy_val))
+        mock_run.assert_not_called()
+
+    def test_validate_scan_range_valid_and_invalid(self):
+        """Test validate_scan_range accepts valid ranges and rejects invalid ones."""
+        start_obj, end_obj, total = validate_scan_range('192.168.43.1', '192.168.43.254')
+        self.assertEqual(start_obj, ipaddress.IPv4Address('192.168.43.1'))
+        self.assertEqual(end_obj, ipaddress.IPv4Address('192.168.43.254'))
+        self.assertEqual(total, 254)
+
+        _, _, single_total = validate_scan_range('8.8.8.8', '8.8.8.8')
+        self.assertEqual(single_total, 1)
+
+        with self.assertRaises(TypeError):
+            validate_scan_range(False, '192.168.43.254')
+        with self.assertRaises(ValueError):
+            validate_scan_range('192.168.43.1', '2001:db8::1')
+        with self.assertRaises(ValueError):
+            validate_scan_range('192.168.43.10', '192.168.43.1')
+        with self.assertRaises(ValueError):
+            validate_scan_range('192.168.0.1', '192.168.1.254')
+        with self.assertRaises(ValueError):
+            validate_scan_range('A' * 101, '192.168.43.1')
+        with self.assertRaises(ValueError):
+            validate_scan_range(-1, 10)
+
+    def test_parse_cidr(self):
+        """Test parse_cidr resolves valid CIDRs and enforces max_ips limit."""
+        start_obj, end_obj = parse_cidr('192.168.43.0/24')
+        self.assertEqual(start_obj, ipaddress.IPv4Address('192.168.43.1'))
+        self.assertEqual(end_obj, ipaddress.IPv4Address('192.168.43.254'))
+
+        s32, e32 = parse_cidr('8.8.8.8/32')
+        self.assertEqual(s32, ipaddress.IPv4Address('8.8.8.8'))
+        self.assertEqual(e32, ipaddress.IPv4Address('8.8.8.8'))
+
+        s31, e31 = parse_cidr('8.8.8.0/31')
+        self.assertEqual(s31, ipaddress.IPv4Address('8.8.8.0'))
+        self.assertEqual(e31, ipaddress.IPv4Address('8.8.8.1'))
+
+        with self.assertRaises(ValueError):
+            parse_cidr('10.0.0.0/8')
+        with self.assertRaises(ValueError):
+            parse_cidr('192.168.0.0/23')
+        with self.assertRaises(ValueError):
+            parse_cidr('192.168.43.0/24' + ' ' * 100)
+
+    def test_parse_args_and_cli_validation(self):
+        """Test CLI argument parsing and invalid flag error handling."""
+        args = parse_args(['--cidr', '8.8.8.0/29', '--timeout', '2', '--workers', '16', '--allow-private'])
+        self.assertEqual(args.cidr, '8.8.8.0/29')
+        self.assertEqual(args.timeout, 2)
+        self.assertEqual(args.workers, 16)
+        self.assertTrue(args.allow_private)
+
+        result = subprocess.run(
+            [sys.executable, 'testping1.py', '--cidr', '8.8.8.0/29', '--start', '8.8.8.1'],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('--cidr cannot be combined with --start or --end', result.stderr)
+
+        result_end_only = subprocess.run(
+            [sys.executable, 'testping1.py', '--end', '8.8.8.8'],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(result_end_only.returncode, 0)
+        self.assertIn('--end requires --start', result_end_only.stderr)
+
+        result_bad_timeout = subprocess.run(
+            [sys.executable, 'testping1.py', '--timeout', '0'],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(result_bad_timeout.returncode, 0)
+        self.assertIn('Timeout must be between 1 and 100', result_bad_timeout.stderr)
 
 if __name__ == '__main__':
     unittest.main()

@@ -1,3 +1,5 @@
+import argparse
+import atexit
 import os
 import subprocess  # nosec B404
 import concurrent.futures
@@ -5,11 +7,24 @@ import ipaddress
 import logging
 import shutil
 import re
+import sys
 from tqdm import tqdm  # Install with `pip install tqdm`
+
+MAX_SCAN_IPS = 256
+MAX_TIMEOUT_SECONDS = 100
+MAX_INPUT_LENGTH = 100
+
+_PRIVATE_LAN_NETWORKS_V4 = (
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+)
+_PRIVATE_LAN_NETWORK_V6 = ipaddress.IPv6Network("fc00::/7")
 
 # ⚡ Bolt: Cached DEVNULL file descriptor to minimize subprocess spawn overhead
 # and kernel syscalls when firing thousands of concurrent pings.
 DEVNULL_FD = open(os.devnull, "wb")
+atexit.register(lambda: DEVNULL_FD.close() if not DEVNULL_FD.closed else None)
 
 # ⚡ Bolt: Cache compiled regex for IPv6 scope_id validation.
 # Calling re.compile() once at module load avoids the overhead of parsing and compiling
@@ -33,12 +48,22 @@ if not PING_PATH:
     # falling back to a relative path ("ping") which could execute a malicious local file.
     raise RuntimeError("Required 'ping' binary not found in system PATH.")
 
-def is_reachable(ip, timeout=1):
+def _is_private_lan_ip(ip_obj, is_ipv6):
+    """Return True if ip_obj belongs to an RFC 1918 IPv4 or RFC 4193 IPv6 ULA range."""
+    if is_ipv6:
+        return ip_obj in _PRIVATE_LAN_NETWORK_V6
+    return any(ip_obj in net for net in _PRIVATE_LAN_NETWORKS_V4)
+
+
+def is_reachable(ip, timeout=1, allow_private=False):
     """Checks if a device at the given IP address is reachable with a ping.
 
     Args:
-        ip (str): The IP address to ping.
-        timeout (int, optional): The timeout in seconds for the ping. Defaults to 1.
+        ip (str | ipaddress.IPv4Address | ipaddress.IPv6Address): The IP address to ping.
+        timeout (int, optional): The timeout in seconds for the ping (1-100). Defaults to 1.
+        allow_private (bool, optional): Allow RFC 1918 private IPv4 and RFC 4193 IPv6 ULA
+            addresses while keeping loopback, link-local, multicast, and reserved ranges
+            blocked. Defaults to False.
 
     Returns:
         bool: True if the ping is successful, False otherwise.
@@ -183,6 +208,9 @@ def is_reachable(ip, timeout=1):
                     if unwrapped is not None:
                         is_blocked = not unwrapped.is_global or unwrapped.is_multicast
 
+    if is_blocked and allow_private is True and _is_private_lan_ip(ip_obj, is_ipv6):
+        is_blocked = False
+
     if is_blocked:
         # 🛡️ Sentinel: Sanitize log input using repr() to prevent CRLF/Log Injection
         # IPv6 addresses can contain an arbitrary scope ID (e.g., %eth0\r\n) which is
@@ -269,56 +297,136 @@ def is_reachable(ip, timeout=1):
         logging.error("Ping command timed out unexpectedly.")
         return False
 
+def _validate_ip_raw_input(value, label="IP address"):
+    """Validate raw IP input before passing to ipaddress.ip_address()."""
+    if type(value) is bool:
+        raise TypeError(f"{label} cannot be a boolean")
+    if type(value) is int and not (0 <= value <= (2**128 - 1)):
+        raise ValueError(f"{label} integer out of range")
+    if isinstance(value, (str, bytes)) and len(value) > MAX_INPUT_LENGTH:
+        raise ValueError(f"{label} input too long")
+
+
+def validate_scan_range(start_ip, end_ip, max_ips=MAX_SCAN_IPS):
+    """Validate start/end IP scan boundaries and enforce version and size limits."""
+    # 🛡️ Sentinel: Prevent Type Confusion (CWE-843)
+    if type(start_ip) is bool or type(end_ip) is bool:
+        raise TypeError("IP addresses cannot be booleans")
+
+    _validate_ip_raw_input(start_ip, "start_ip")
+    _validate_ip_raw_input(end_ip, "end_ip")
+
+    start_obj = ipaddress.ip_address(start_ip)
+    end_obj = ipaddress.ip_address(end_ip)
+
+    # 🛡️ Sentinel: Validate IP versions match to prevent unhandled TypeError
+    if start_obj.version != end_obj.version:
+        raise ValueError("start_ip and end_ip must be of the same IP version")
+
+    if start_obj > end_obj:
+        raise ValueError("start_ip must be less than or equal to end_ip")
+
+    total_ips = int(end_obj) - int(start_obj) + 1
+
+    # Limit to max_ips (typically one /24 subnet) to prevent Denial of Service
+    if total_ips > max_ips:
+        raise ValueError(f"Scan range too large ({total_ips} IPs). Maximum {max_ips} IPs allowed per scan.")
+
+    return start_obj, end_obj, total_ips
+
+
+def parse_cidr(cidr_str, max_ips=MAX_SCAN_IPS):
+    """Parse a CIDR notation string into (start_ip, end_ip) bounded by max_ips."""
+    if type(cidr_str) is not str or len(cidr_str) > MAX_INPUT_LENGTH:
+        raise ValueError("CIDR input must be a valid string <= 100 characters")
+
+    network = ipaddress.ip_network(cidr_str, strict=False)
+    if network.version == 4 and network.num_addresses > 2:
+        host_count = network.num_addresses - 2
+        start_obj = network.network_address + 1
+        end_obj = network.broadcast_address - 1
+    else:
+        host_count = network.num_addresses
+        start_obj = network.network_address
+        end_obj = network.broadcast_address
+
+    if host_count > max_ips:
+        raise ValueError(f"Scan range too large ({host_count} IPs). Maximum {max_ips} IPs allowed per scan.")
+
+    return start_obj, end_obj
+
+
+def parse_args(argv=None):
+    """Parse command-line options for the network ping scanner."""
+    parser = argparse.ArgumentParser(
+        description="Concurrent ICMP ping scanner with strict SSRF and input validation."
+    )
+    parser.add_argument("--start", dest="start_ip", help="Starting IPv4/IPv6 address.")
+    parser.add_argument("--end", dest="end_ip", help="Ending IPv4/IPv6 address (defaults to --start if omitted).")
+    parser.add_argument("--cidr", help="CIDR range to scan (e.g. 192.168.43.0/24). Cannot be combined with --start/--end.")
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=1,
+        help="Ping timeout in seconds (1-100, default: 1).",
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=MAX_SCAN_IPS,
+        help=f"Maximum concurrent worker threads (1-{MAX_SCAN_IPS}, default: {MAX_SCAN_IPS}).",
+    )
+    parser.add_argument(
+        "--allow-private",
+        action="store_true",
+        help="Allow scanning RFC 1918 private IPv4 and RFC 4193 IPv6 ULA ranges.",
+    )
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Enable verbose diagnostic logging.",
+    )
+    return parser.parse_args(argv)
+
+
 if __name__ == "__main__":
     # Example usage: Check reachability within a specific subnet (replace with your allowed range)
     start_ip = "192.168.43.1"  # Adjust starting IP
     end_ip = "192.168.43.254"  # Adjust ending IP (modify for your network)
 
     # Ensure you have permission to scan this subnet!
+    args = parse_args()
+    if args.verbose:
+        logging.basicConfig(level=logging.INFO, format="%(levelname)s:%(name)s:%(message)s")
 
     # 🛡️ Sentinel: Validate main block inputs to prevent arbitrary execution or DoS
     # Ensure start_ip and end_ip are valid IP addresses, are in the correct order,
     # and limit the maximum scan range to prevent resource exhaustion.
     try:
-        # 🛡️ Sentinel: Prevent Type Confusion (CWE-843)
-        # Python's bool inherits from int. Explicitly reject booleans before integer checks
-        # and ipaddress parsing to prevent them evaluating as 0.0.0.0 or 0.0.0.1.
-        if type(start_ip) is bool or type(end_ip) is bool:
-            raise TypeError("IP addresses cannot be booleans")
+        if not (1 <= args.timeout <= MAX_TIMEOUT_SECONDS):
+            raise ValueError(f"Timeout must be between 1 and {MAX_TIMEOUT_SECONDS} seconds")
+        if not (1 <= args.workers <= MAX_SCAN_IPS):
+            raise ValueError(f"Workers must be between 1 and {MAX_SCAN_IPS}")
 
-        # ⚡ Bolt: Optimize numeric bounds checking by using a combined short-circuiting chain.
-        # This is faster and cleaner than using multiple separate `if` conditions.
-        if type(start_ip) is int and not (0 <= start_ip <= (2**128 - 1)):
-            raise ValueError("start_ip integer out of range")
-        if type(end_ip) is int and not (0 <= end_ip <= (2**128 - 1)):
-            raise ValueError("end_ip integer out of range")
-        if isinstance(start_ip, (str, bytes)) and len(start_ip) > 100:
-            raise ValueError("start_ip input too long")
-        if isinstance(end_ip, (str, bytes)) and len(end_ip) > 100:
-            raise ValueError("end_ip input too long")
+        if args.cidr is not None:
+            if args.start_ip is not None or args.end_ip is not None:
+                raise ValueError("--cidr cannot be combined with --start or --end")
+            start_obj, end_obj = parse_cidr(args.cidr, max_ips=MAX_SCAN_IPS)
+            start_ip, end_ip = start_obj, end_obj
+        elif args.start_ip is not None:
+            start_ip = args.start_ip
+            end_ip = args.end_ip if args.end_ip is not None else args.start_ip
+        elif args.end_ip is not None:
+            raise ValueError("--end requires --start")
 
-        start_obj = ipaddress.ip_address(start_ip)
-        end_obj = ipaddress.ip_address(end_ip)
-
-        # 🛡️ Sentinel: Validate IP versions match to prevent unhandled TypeError
-        # Comparing IPv4 and IPv6 addresses raises a TypeError which crashes the script.
-        if start_obj.version != end_obj.version:
-            raise ValueError("start_ip and end_ip must be of the same IP version")
-
-        if start_obj > end_obj:
-            raise ValueError("start_ip must be less than or equal to end_ip")
-
-        total_ips = int(end_obj) - int(start_obj) + 1
-
-        # Limit to 256 IPs (typically one /24 subnet) to prevent Denial of Service
-        if total_ips > 256:
-            raise ValueError(f"Scan range too large ({total_ips} IPs). Maximum 256 IPs allowed per scan.")
+        start_obj, end_obj, total_ips = validate_scan_range(start_ip, end_ip, max_ips=MAX_SCAN_IPS)
 
     except (ValueError, TypeError) as e:
         # 🛡️ Sentinel: Sanitize log input to prevent CRLF/Log Injection
         # The exception message contains the unparsed, potentially malicious IP string.
         logging.error(f"Invalid scan range configuration: {repr(str(e))}")
-        exit(1)
+        sys.exit(1)
 
     # ⚡ Bolt: Optimize sequential IP address generation
     # Pre-computing the base integer and directly instantiating the specific IP class
@@ -345,23 +453,25 @@ if __name__ == "__main__":
     # ⚡ Bolt: Increase ThreadPoolExecutor max_workers to total_ips (up to a limit)
     # Allows more concurrent pings, drastically reducing scan time from ~6.5s to ~1.5s
     # when many addresses are unreachable and timeout.
-    max_workers = min(total_ips, 256)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+    max_workers = min(total_ips, args.workers)
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
+    pending_futures = []
+    try:
         # ⚡ Bolt: Optimize Memory Usage with Map Function
         # Using map() instead of a generator expression to feed the initial data into the executor submission loop.
         # This changes the intermediate storage memory complexity from O(N) to O(1) by avoiding the allocation
         # of an intermediate list in memory, while pushing iteration overhead to C for faster execution.
         def _submit(ip):
-            f = executor.submit(is_reachable, ip)
+            f = executor.submit(is_reachable, ip, args.timeout, args.allow_private)
             f.ip_address = ip
             return f
 
-        futures = map(_submit, ips_to_scan)
+        pending_futures = list(map(_submit, ips_to_scan))
 
         # ⚡ Bolt: Wrapped as_completed directly with tqdm to delegate progress tracking
         # to its optimized internal C/Python iteration logic. This eliminates the manual
         # context manager and pbar.update(1) overhead, yielding ~20% faster loop iteration.
-        for future in tqdm(concurrent.futures.as_completed(futures), total=total_ips, desc="Scanning network..."):
+        for future in tqdm(concurrent.futures.as_completed(pending_futures), total=total_ips, desc="Scanning network..."):
             ip_address = future.ip_address
             # Removing pbar.set_description(f"Pinging {ip_address}...") here avoids console I/O bottleneck
 
@@ -369,6 +479,14 @@ if __name__ == "__main__":
                 # ⚡ Bolt: Replaced print() with tqdm.write() to prevent synchronous console I/O
                 # bottlenecks and progress bar redraw interference when rendering rapid output.
                 tqdm.write(f"Device reachable at: {ip_address}")
+    except KeyboardInterrupt:
+        for f in pending_futures:
+            f.cancel()
+        executor.shutdown(wait=False, cancel_futures=True)
+        tqdm.write("\nScan interrupted by user.")
+        sys.exit(130)
+    else:
+        executor.shutdown(wait=True)
 
     print("Scanning complete.")
 
